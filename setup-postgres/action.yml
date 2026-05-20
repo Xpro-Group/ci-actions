@@ -104,4 +104,4 @@ runs:
 
         echo ""
         echo "✅ Postgres ready. Pakai URI di step selanjutnya:"
-        echo "   \${{ steps.<id-step-ini>.outputs.uri }}"
+        echo "   $${{ steps.<id-step-ini>.outputs.uri }}"
