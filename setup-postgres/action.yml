@@ -1,38 +1,37 @@
-name: 'Setup CI Postgres'
-description: 'Spawn ephemeral Postgres container yang accessible via localhost dari self-hosted runner'
+name: "Setup CI Postgres"
+description: "Spawn ephemeral Postgres container dengan hostname unique per job. Paralel-safe."
 
 inputs:
   version:
-    description: 'Postgres version (e.g. 16, 15, 14)'
+    description: "Postgres version (16, 15, 14, dll)"
     required: false
-    default: '16'
+    default: "16"
   database:
-    description: 'Database name'
+    description: "Database name"
     required: false
-    default: 'ci_db'
+    default: "ci_db"
   user:
-    description: 'Postgres user'
+    description: "Postgres user"
     required: false
-    default: 'ci_user'
+    default: "ci_user"
   password:
-    description: 'Postgres password'
+    description: "Postgres password"
     required: false
-    default: 'ci_password'
-  port:
-    description: 'Port to expose (default 5432)'
-    required: false
-    default: '5432'
+    default: "ci_password"
 
 outputs:
   uri:
-    description: 'Connection URI untuk akses Postgres'
+    description: "Connection URI ke Postgres — WAJIB pakai output ini di workflow, jangan hardcode localhost"
     value: ${{ steps.spawn.outputs.uri }}
+  host:
+    description: "Hostname Postgres (unique per job, contoh: pg-12345-1-abc123)"
+    value: ${{ steps.spawn.outputs.host }}
   container_name:
-    description: 'Nama container untuk reference'
+    description: "Nama container untuk reference"
     value: ${{ steps.spawn.outputs.container_name }}
 
 runs:
-  using: 'composite'
+  using: "composite"
   steps:
     - name: Spawn Postgres container
       id: spawn
@@ -40,26 +39,32 @@ runs:
       run: |
         set -e
 
-        # Container name unique per workflow run, biar parallel jobs aman
-        CONTAINER_NAME="ci-postgres-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}"
-        # Sanitize (job name bisa ada special chars)
-        CONTAINER_NAME=$(echo "$CONTAINER_NAME" | tr -cd 'a-zA-Z0-9_-' | cut -c1-63)
+        # Unique identifier per job (paralel-safe)
+        # SUFFIX random + run_id + run_attempt = effectively unique
+        SUFFIX=$(date +%s%N | sha256sum | cut -c1-6)
+        UNIQUE_ID="${{ github.run_id }}-${{ github.run_attempt }}-${SUFFIX}"
 
-        # Network dari env runner (di-set di docker-compose.yml)
+        # Hostname format: pg-<runid>-<attempt>-<random>
+        # Max 63 chars (DNS limit), lowercase, valid DNS chars only
+        HOST_NAME="pg-${UNIQUE_ID}"
+        HOST_NAME=$(echo "$HOST_NAME" | tr '[:upper:]' '[:lower:]' | cut -c1-63)
+        CONTAINER_NAME="${HOST_NAME}"
+
         NETWORK="${CI_NETWORK:-ci-network}"
 
-        echo "==> Spawning Postgres ${{ inputs.version }} sebagai '${CONTAINER_NAME}' di network '${NETWORK}'..."
+        echo "==> Spawning Postgres ${{ inputs.version }}"
+        echo "    Hostname:  ${HOST_NAME}"
+        echo "    Network:   ${NETWORK}"
 
-        # Cleanup kalau ada container lama dengan nama sama (defense in depth)
+        # Cleanup defensive
         docker rm -f "${CONTAINER_NAME}" 2>/dev/null || true
 
-        # Spawn container di network yang sama dengan runner
-        # Hostname = 'postgres' agar workflow bisa pakai hostname itu
-        # ATAU lewat alias (kita pakai alias biar gak konflik kalau multiple postgres)
+        # Spawn dengan hostname unique
         docker run -d \
           --name "${CONTAINER_NAME}" \
+          --hostname "${HOST_NAME}" \
           --network "${NETWORK}" \
-          --network-alias postgres \
+          --network-alias "${HOST_NAME}" \
           -e POSTGRES_USER="${{ inputs.user }}" \
           -e POSTGRES_PASSWORD="${{ inputs.password }}" \
           -e POSTGRES_DB="${{ inputs.database }}" \
@@ -69,7 +74,7 @@ runs:
           --health-retries 20 \
           postgres:${{ inputs.version }}
 
-        echo "==> Waiting for Postgres siap menerima koneksi..."
+        echo "==> Waiting for Postgres siap..."
         for i in {1..30}; do
           STATUS=$(docker inspect --format='{{.State.Health.Status}}' "${CONTAINER_NAME}" 2>/dev/null || echo "starting")
           if [ "$STATUS" = "healthy" ]; then
@@ -78,29 +83,25 @@ runs:
           fi
           if [ "$i" = "30" ]; then
             echo "::error::Postgres gagal start dalam 90 detik"
-            docker logs "${CONTAINER_NAME}"
+            echo "Container logs:"
+            docker logs "${CONTAINER_NAME}" 2>&1 | tail -50 || true
+            docker rm -f "${CONTAINER_NAME}" 2>/dev/null || true
             exit 1
           fi
           sleep 3
         done
 
-        # Output untuk dipakai step lain
-        # 'postgres' di sini = network alias, runner bisa resolve ini
-        URI="postgres://${{ inputs.user }}:${{ inputs.password }}@postgres:${{ inputs.port }}/${{ inputs.database }}"
+        # Build URI dengan hostname unique
+        URI="postgres://${{ inputs.user }}:${{ inputs.password }}@${HOST_NAME}:5432/${{ inputs.database }}"
+
         echo "container_name=${CONTAINER_NAME}" >> "$GITHUB_OUTPUT"
+        echo "host=${HOST_NAME}" >> "$GITHUB_OUTPUT"
         echo "uri=${URI}" >> "$GITHUB_OUTPUT"
 
-        # Save container name untuk cleanup step (post-action)
-        echo "${CONTAINER_NAME}" > "${RUNNER_TEMP}/ci-postgres-container-name"
-
-    # CRITICAL: cleanup container saat job selesai (sukses atau gagal)
-    # 'post:' di composite action otomatis dijalankan setelah job selesai.
-    # Tapi composite action gak support 'post:' langsung — solusinya pakai
-    # step yang di-trigger via if: always() di workflow caller.
-    # Sebagai backup: registrasi container ke list buat cleanup
-    - name: Register cleanup trap
-      shell: bash
-      run: |
-        # Pastikan file cleanup ada
+        # Register untuk cleanup
         CLEANUP_LIST="${RUNNER_TEMP}/ci-cleanup-containers"
-        echo "${{ steps.spawn.outputs.container_name }}" >> "${CLEANUP_LIST}"
+        echo "${CONTAINER_NAME}" >> "${CLEANUP_LIST}"
+
+        echo ""
+        echo "✅ Postgres ready. Pakai URI di step selanjutnya:"
+        echo "   \${{ steps.<id-step-ini>.outputs.uri }}"
