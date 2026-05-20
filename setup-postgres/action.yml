@@ -1,0 +1,106 @@
+name: 'Setup CI Postgres'
+description: 'Spawn ephemeral Postgres container yang accessible via localhost dari self-hosted runner'
+
+inputs:
+  version:
+    description: 'Postgres version (e.g. 16, 15, 14)'
+    required: false
+    default: '16'
+  database:
+    description: 'Database name'
+    required: false
+    default: 'ci_db'
+  user:
+    description: 'Postgres user'
+    required: false
+    default: 'ci_user'
+  password:
+    description: 'Postgres password'
+    required: false
+    default: 'ci_password'
+  port:
+    description: 'Port to expose (default 5432)'
+    required: false
+    default: '5432'
+
+outputs:
+  uri:
+    description: 'Connection URI untuk akses Postgres'
+    value: ${{ steps.spawn.outputs.uri }}
+  container_name:
+    description: 'Nama container untuk reference'
+    value: ${{ steps.spawn.outputs.container_name }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Spawn Postgres container
+      id: spawn
+      shell: bash
+      run: |
+        set -e
+
+        # Container name unique per workflow run, biar parallel jobs aman
+        CONTAINER_NAME="ci-postgres-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}"
+        # Sanitize (job name bisa ada special chars)
+        CONTAINER_NAME=$(echo "$CONTAINER_NAME" | tr -cd 'a-zA-Z0-9_-' | cut -c1-63)
+
+        # Network dari env runner (di-set di docker-compose.yml)
+        NETWORK="${CI_NETWORK:-ci-network}"
+
+        echo "==> Spawning Postgres ${{ inputs.version }} sebagai '${CONTAINER_NAME}' di network '${NETWORK}'..."
+
+        # Cleanup kalau ada container lama dengan nama sama (defense in depth)
+        docker rm -f "${CONTAINER_NAME}" 2>/dev/null || true
+
+        # Spawn container di network yang sama dengan runner
+        # Hostname = 'postgres' agar workflow bisa pakai hostname itu
+        # ATAU lewat alias (kita pakai alias biar gak konflik kalau multiple postgres)
+        docker run -d \
+          --name "${CONTAINER_NAME}" \
+          --network "${NETWORK}" \
+          --network-alias postgres \
+          -e POSTGRES_USER="${{ inputs.user }}" \
+          -e POSTGRES_PASSWORD="${{ inputs.password }}" \
+          -e POSTGRES_DB="${{ inputs.database }}" \
+          --health-cmd "pg_isready -U ${{ inputs.user }} -d ${{ inputs.database }}" \
+          --health-interval 3s \
+          --health-timeout 3s \
+          --health-retries 20 \
+          postgres:${{ inputs.version }}
+
+        echo "==> Waiting for Postgres siap menerima koneksi..."
+        for i in {1..30}; do
+          STATUS=$(docker inspect --format='{{.State.Health.Status}}' "${CONTAINER_NAME}" 2>/dev/null || echo "starting")
+          if [ "$STATUS" = "healthy" ]; then
+            echo "==> Postgres ready ✅"
+            break
+          fi
+          if [ "$i" = "30" ]; then
+            echo "::error::Postgres gagal start dalam 90 detik"
+            docker logs "${CONTAINER_NAME}"
+            exit 1
+          fi
+          sleep 3
+        done
+
+        # Output untuk dipakai step lain
+        # 'postgres' di sini = network alias, runner bisa resolve ini
+        URI="postgres://${{ inputs.user }}:${{ inputs.password }}@postgres:${{ inputs.port }}/${{ inputs.database }}"
+        echo "container_name=${CONTAINER_NAME}" >> "$GITHUB_OUTPUT"
+        echo "uri=${URI}" >> "$GITHUB_OUTPUT"
+
+        # Save container name untuk cleanup step (post-action)
+        echo "${CONTAINER_NAME}" > "${RUNNER_TEMP}/ci-postgres-container-name"
+
+    # CRITICAL: cleanup container saat job selesai (sukses atau gagal)
+    # 'post:' di composite action otomatis dijalankan setelah job selesai.
+    # Tapi composite action gak support 'post:' langsung — solusinya pakai
+    # step yang di-trigger via if: always() di workflow caller.
+    # Sebagai backup: registrasi container ke list buat cleanup
+    - name: Register cleanup trap
+      shell: bash
+      run: |
+        # Pastikan file cleanup ada
+        CLEANUP_LIST="${RUNNER_TEMP}/ci-cleanup-containers"
+        echo "${{ steps.spawn.outputs.container_name }}" >> "${CLEANUP_LIST}"

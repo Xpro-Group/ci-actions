@@ -1,0 +1,24 @@
+name: 'Cleanup CI Containers'
+description: 'Hapus semua container CI yang di-spawn oleh setup-postgres, setup-redis, dll'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Cleanup spawned containers
+      shell: bash
+      run: |
+        CLEANUP_LIST="${RUNNER_TEMP}/ci-cleanup-containers"
+        if [ ! -f "$CLEANUP_LIST" ]; then
+          echo "Gak ada container yang perlu di-cleanup."
+          exit 0
+        fi
+
+        while IFS= read -r container_name; do
+          if [ -n "$container_name" ]; then
+            echo "==> Removing container: ${container_name}"
+            docker rm -f "$container_name" 2>/dev/null || echo "  (already gone)"
+          fi
+        done < "$CLEANUP_LIST"
+
+        rm -f "$CLEANUP_LIST"
+        echo "✅ Cleanup done."
